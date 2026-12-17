@@ -1,295 +1,604 @@
-#include <WiFi.h>
-#include <HTTPClient.h>
-#include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
-#include <ESP32Servo.h>
-#include "time.h"
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MediCare // IoT Smart Medicine Dispenser</title>
+  <style>
+    :root {
+      --bg: #080808;
+      --card: #121212;
+      --border: #272727;
+      --white: #ffffff;
+      --gray: #9a9a9a;
+      --dark-text: #0c0c0c;
+    }
 
-// ================= 1. WI-FI / HOTSPOT CREDENTIALS =================
-const char* ssid     = "YOUR_WIFI_NAME";
-const char* password = "YOUR_WIFI_PASSWORD";
+    * { box-sizing: border-box; }
 
-// ================= 2. LOCAL FLASK SERVER ENDPOINT =================
-// Replace <LAPTOP_IP> with your laptop's IPv4 address (e.g., http://10.146.179.99:5000/api/dose)
-const char* serverUrl = "http://<LAPTOP_IP>:5000/api/dose";
+    body {
+      margin: 0;
+      padding: 28px 16px;
+      background: var(--bg);
+      color: var(--white);
+      font-family: 'Inter', 'Segoe UI', Arial, sans-serif;
+      line-height: 1.5;
+    }
 
-// ================= 3. NTP TIME SETTINGS (IST = UTC + 5:30) =================
-const char* ntpServer      = "pool.ntp.org";
-const long  gmtOffset_sec  = 5 * 3600 + 30 * 60;
-const int   daylightOffset = 0;
+    .container {
+      max-width: 1020px;
+      margin: 0 auto;
+    }
 
-// ================= 4. OLED SETTINGS =================
-#define SCREEN_WIDTH 128
-#define SCREEN_HEIGHT 64
-#define OLED_RESET    -1
-#define SCREEN_ADDRESS 0x3C
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
-bool oledReady = false;
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      padding-bottom: 20px;
+      margin-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+    }
 
-// ================= 5. PIN DEFINITIONS =================
-const int PIN_SERVO   = 13;
-const int PIN_IR      = 32;
-const int PIN_LED_M   = 25; // Morning LED
-const int PIN_LED_A   = 26; // Afternoon LED
-const int PIN_LED_N   = 27; // Night LED
-const int PIN_BUZZER  = 4;  // Passive Buzzer (PWM Tone)
+    .title-group h1 {
+      margin: 0;
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: -0.6px;
+      text-transform: uppercase;
+    }
 
-const int PIN_BTN_M   = 18; // Morning Button (Active LOW)
-const int PIN_BTN_A   = 19; // Afternoon Button (Active LOW)
-const int PIN_BTN_N   = 23; // Night Button (Active LOW)
+    .title-group p {
+      margin: 4px 0 0;
+      font-size: 12px;
+      letter-spacing: 1px;
+      color: var(--gray);
+      text-transform: uppercase;
+    }
 
-// ================= 6. DOSE SCHEDULE (24-Hour Format) =================
-struct DoseSchedule {
-  const char* name;
-  int hour;
-  int minute;
-  int ledPin;
-  int btnPin;
-  bool triggeredToday;
-  bool takenToday;
-};
+    .sync-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--white);
+      color: var(--dark-text);
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.6px;
+      text-transform: uppercase;
+    }
 
-DoseSchedule doses[3] = {
-  {"Morning",   8,  0, PIN_LED_M, PIN_BTN_M, false, false},
-  {"Afternoon", 13, 0, PIN_LED_A, PIN_BTN_A, false, false},
-  {"Night",     20, 0, PIN_LED_N, PIN_BTN_N, false, false}
-};
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #000;
+    }
 
-const int SERVO_LOCK_ANGLE            = 0;
-const int SERVO_UNLOCK_ANGLE          = 90;
-const unsigned long CONFIRM_WINDOW_MS = 30000;
+    .hero-card {
+      background: var(--white);
+      color: var(--dark-text);
+      border-radius: 16px;
+      padding: 24px;
+      margin-bottom: 22px;
+    }
 
-Servo lockServo;
+    .hero-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
 
-void showOledMessage(const char* line1, const char* line2 = "", const char* line3 = "") {
-  if (!oledReady) return;
-  display.clearDisplay();
-  display.setTextSize(1);
-  display.setTextColor(SSD1306_WHITE);
-  display.setCursor(0, 2);
-  display.println(line1);
+    .hero-top h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: 0.8px;
+      text-transform: uppercase;
+    }
 
-  if (strlen(line2) > 0) {
-    display.setTextSize(2);
-    display.setCursor(0, 18);
-    display.println(line2);
-  }
+    .hero-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border: 1px solid #000;
+      border-radius: 6px;
+      text-transform: uppercase;
+    }
 
-  if (strlen(line3) > 0) {
-    display.setTextSize(1);
-    display.setCursor(0, 48);
-    display.println(line3);
-  }
-  display.display();
-}
+    .profile-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
+    }
 
-void setAllLedsOff() {
-  digitalWrite(PIN_LED_M, LOW);
-  digitalWrite(PIN_LED_A, LOW);
-  digitalWrite(PIN_LED_N, LOW);
-}
+    .profile-item {
+      background: #f5f5f5;
+      border: 1px solid #dcdcdc;
+      border-radius: 10px;
+      padding: 14px;
+    }
 
-void buzzerOn() {
-  ledcWrite(PIN_BUZZER, 128);
-}
+    .profile-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: #555;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
 
-void buzzerOff() {
-  ledcWrite(PIN_BUZZER, 0);
-}
+    .profile-val {
+      font-size: 17px;
+      font-weight: 800;
+      margin-top: 4px;
+      color: #000;
+    }
 
-bool isMedicineDetectedByIR() {
-  return (digitalRead(PIN_IR) == LOW);
-}
+    .metrics-row {
+      display: grid;
+      grid-template-columns: 2fr 1fr 1fr 1fr;
+      gap: 14px;
+      margin-bottom: 22px;
+    }
 
-bool isConfirmButtonPressed(int slotIndex) {
-  if (digitalRead(doses[slotIndex].btnPin) == LOW) return true;
-  if (digitalRead(PIN_BTN_M) == LOW || digitalRead(PIN_BTN_A) == LOW || digitalRead(PIN_BTN_N) == LOW) {
-    return true;
-  }
-  return false;
-}
+    @media (max-width: 760px) {
+      .metrics-row { grid-template-columns: 1fr 1fr; }
+    }
 
-String getCurrentTimeString() {
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) return "Time Unavailable";
-  char buf[32];
-  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
-  return String(buf);
-}
+    .metric-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
 
-void sendRecordToLocalServer(const char* slotName, const char* status) {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi disconnected; record not sent.");
-    return;
-  }
+    .metric-label {
+      font-size: 11px;
+      color: var(--gray);
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      font-weight: 700;
+    }
 
-  WiFiClient client;
-  HTTPClient http;
-  http.setTimeout(5000);
+    .metric-number {
+      font-size: 24px;
+      font-weight: 800;
+      margin-top: 6px;
+    }
 
-  String timestamp = getCurrentTimeString();
-  String payload = String("{\"patient_slot\":\"") + slotName +
-                   "\",\"status\":\"" + status +
-                   "\",\"timestamp\":\"" + timestamp + "\"}";
+    .status-line {
+      font-size: 14px;
+      font-weight: 700;
+      margin-top: 6px;
+      color: var(--white);
+    }
 
-  if (http.begin(client, serverUrl)) {
-    http.addHeader("Content-Type", "application/json");
-    int httpCode = http.POST(payload);
-    Serial.printf("Local server POST (%s - %s) -> HTTP %d\n", slotName, status, httpCode);
-    http.end();
-  } else {
-    Serial.println("Failed to connect to local server URL.");
-  }
-}
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+      margin-bottom: 22px;
+    }
 
-void triggerDoseReminder(int index) {
-  Serial.printf("\n=== %s Reminder Started ===\n", doses[index].name);
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
 
-  setAllLedsOff();
-  digitalWrite(doses[index].ledPin, HIGH);
-  lockServo.write(SERVO_UNLOCK_ANGLE);
-  showOledMessage("MEDICINE TIME", doses[index].name, "Press Btn / Take Pill");
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: 0.8px;
+      text-transform: uppercase;
+    }
 
-  unsigned long startTime = millis();
-  bool confirmed = false;
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+    }
 
-  while (millis() - startTime < CONFIRM_WINDOW_MS) {
-    buzzerOn();
-    for (int i = 0; i < 4; i++) {
-      if (isConfirmButtonPressed(index) || isMedicineDetectedByIR()) {
-        confirmed = true;
-        break;
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--gray);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    input {
+      background: #0a0a0a;
+      border: 1px solid #333;
+      color: var(--white);
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 14px;
+      outline: none;
+    }
+
+    input:focus {
+      border-color: var(--white);
+    }
+
+    .btn-group {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .btn {
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.5px;
+      text-transform: uppercase;
+      cursor: pointer;
+      border: 1px solid var(--white);
+    }
+
+    .btn-solid {
+      background: var(--white);
+      color: var(--dark-text);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: var(--white);
+      border-color: #4a4a4a;
+    }
+
+    .btn-xs {
+      padding: 6px 11px;
+      font-size: 11px;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    th {
+      text-align: left;
+      padding: 12px;
+      font-size: 11px;
+      color: var(--gray);
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    td {
+      padding: 13px 12px;
+      font-size: 14px;
+      border-bottom: 1px solid #1e1e1e;
+    }
+
+    .badge-taken {
+      display: inline-block;
+      background: var(--white);
+      color: var(--dark-text);
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.5px;
+    }
+
+    .badge-missed {
+      display: inline-block;
+      background: transparent;
+      color: var(--white);
+      border: 1px solid var(--white);
+      padding: 3px 9px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+    }
+
+    .toast {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--white);
+      margin-left: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="title-group">
+        <h1>MediCare // IoT Dispenser</h1>
+        <p>ESP32 Hardware &amp; Automated Adherence Monitoring</p>
+      </div>
+      <div class="sync-badge"><span class="dot"></span> ESP32 Live Sync</div>
+    </div>
+
+    <div class="hero-card">
+      <div class="hero-top">
+        <h2>Active Patient Profile</h2>
+        <span class="hero-tag">Synced to Dispenser</span>
+      </div>
+      <div class="profile-grid">
+        <div class="profile-item">
+          <div class="profile-label">Patient Name</div>
+          <div class="profile-val" id="dispName">{{ patient.name }}</div>
+        </div>
+        <div class="profile-item">
+          <div class="profile-label">Age</div>
+          <div class="profile-val" id="dispAge">{{ patient.age }}</div>
+        </div>
+        <div class="profile-item">
+          <div class="profile-label">Medical Condition</div>
+          <div class="profile-val" id="dispCond">{{ patient.condition }}</div>
+        </div>
+        <div class="profile-item">
+          <div class="profile-label">Dispenser Schedule</div>
+          <div class="profile-val" id="dispTimes">{{ patient.morning_time }} | {{ patient.afternoon_time }} | {{ patient.night_time }}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="metrics-row">
+      <div class="metric-box">
+        <div class="metric-label">Live Hardware Status</div>
+        <div class="status-line" id="liveStatus">{{ status }}</div>
+      </div>
+      <div class="metric-box">
+        <div class="metric-label">Total Events</div>
+        <div class="metric-number" id="statTotal">0</div>
+      </div>
+      <div class="metric-box">
+        <div class="metric-label">Doses Taken</div>
+        <div class="metric-number" id="statTaken">0</div>
+      </div>
+      <div class="metric-box">
+        <div class="metric-label">Doses Missed</div>
+        <div class="metric-number" id="statMissed">0</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Enter &amp; Save Patient Record</h2>
+      </div>
+      <form id="patientForm" onsubmit="savePatientRecord(event)">
+        <div class="form-grid">
+          <div class="field">
+            <label for="pName">Patient Name *</label>
+            <input type="text" id="pName" placeholder="e.g. Sunita Verma" required>
+          </div>
+          <div class="field">
+            <label for="pAge">Age *</label>
+            <input type="text" id="pAge" placeholder="e.g. 64 Years" required>
+          </div>
+          <div class="field">
+            <label for="pCondition">Medical Condition *</label>
+            <input type="text" id="pCondition" placeholder="e.g. BP & Diabetes" required>
+          </div>
+          <div class="field">
+            <label for="mTime">Morning Slot</label>
+            <input type="time" id="mTime" value="{{ patient.morning_time }}">
+          </div>
+          <div class="field">
+            <label for="aTime">Afternoon Slot</label>
+            <input type="time" id="aTime" value="{{ patient.afternoon_time }}">
+          </div>
+          <div class="field">
+            <label for="nTime">Night Slot</label>
+            <input type="time" id="nTime" value="{{ patient.night_time }}">
+          </div>
+        </div>
+        <div style="margin-top:16px; display:flex; align-items:center;">
+          <button type="submit" class="btn btn-solid">Save Patient Record</button>
+          <span id="saveFeedback" class="toast"></span>
+        </div>
+      </form>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Saved Patient Directory</h2>
+        <button class="btn btn-ghost btn-xs" onclick="clearPatients()">Clear Directory</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Patient Name</th>
+              <th>Age</th>
+              <th>Medical Condition</th>
+              <th>Saved At</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="patientListBody">
+            {% if saved_patients|length == 0 %}
+              <tr><td colspan="5" style="text-align:center; color:#777;">No saved patient profiles yet.</td></tr>
+            {% else %}
+              {% for p in saved_patients %}
+                <tr>
+                  <td><strong>{{ p.name }}</strong></td>
+                  <td>{{ p.age }}</td>
+                  <td>{{ p.condition }}</td>
+                  <td style="color:#888; font-size:12px;">{{ p.saved_at or '-' }}</td>
+                  <td><button class="btn btn-ghost btn-xs" onclick="selectPatient({{ loop.index0 }})">Set Active</button></td>
+                </tr>
+              {% endfor %}
+            {% endif %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2 class="card-title">Medication Adherence Log</h2>
+        <div class="btn-group">
+          <button class="btn btn-ghost btn-xs" onclick="simulateDose('TAKEN')">+ Test Taken</button>
+          <button class="btn btn-ghost btn-xs" onclick="simulateDose('MISSED')">+ Test Missed</button>
+          <button class="btn btn-ghost btn-xs" onclick="clearLogs()">Clear Logs</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Date &amp; Time</th>
+              <th>Patient</th>
+              <th>Dose Slot</th>
+              <th>Status</th>
+              <th>Confirmation Method</th>
+            </tr>
+          </thead>
+          <tbody id="historyBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function renderPatientList(list) {
+      const tbody = document.getElementById('patientListBody');
+      if (!list || list.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:#777;">No saved patient profiles yet.</td></tr>';
+        return;
       }
-      delay(50);
+      tbody.innerHTML = list.map((p, idx) => `
+        <tr>
+          <td><strong>${p.name}</strong></td>
+          <td>${p.age}</td>
+          <td>${p.condition}</td>
+          <td style="color:#888; font-size:12px;">${p.saved_at || '-'}</td>
+          <td><button class="btn btn-ghost btn-xs" onclick="selectPatient(${idx})">Set Active</button></td>
+        </tr>
+      `).join('');
     }
-    buzzerOff();
-    if (confirmed) break;
 
-    for (int i = 0; i < 6; i++) {
-      if (isConfirmButtonPressed(index) || isMedicineDetectedByIR()) {
-        confirmed = true;
-        break;
+    async function savePatientRecord(e) {
+      e.preventDefault();
+      const payload = {
+        name: document.getElementById('pName').value,
+        age: document.getElementById('pAge').value,
+        condition: document.getElementById('pCondition').value,
+        morning_time: document.getElementById('mTime').value,
+        afternoon_time: document.getElementById('aTime').value,
+        night_time: document.getElementById('nTime').value
+      };
+
+      const res = await fetch('/api/patient', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (res.ok) {
+        const out = await res.json();
+        const p = out.patient;
+        document.getElementById('dispName').innerText = p.name;
+        document.getElementById('dispAge').innerText = p.age;
+        document.getElementById('dispCond').innerText = p.condition;
+        document.getElementById('dispTimes').innerText = `${p.morning_time} | ${p.afternoon_time} | ${p.night_time}`;
+        renderPatientList(out.saved_patients);
+
+        document.getElementById('patientForm').reset();
+        document.getElementById('saveFeedback').innerText = '✓ Saved!';
+        setTimeout(() => { document.getElementById('saveFeedback').innerText = ''; }, 2500);
       }
-      delay(50);
     }
-    if (confirmed) break;
-  }
 
-  buzzerOff();
-  delay(200);
-
-  if (confirmed) {
-    doses[index].takenToday = true;
-    Serial.printf("TAKEN: %s\n", doses[index].name);
-    showOledMessage("CONFIRMED", doses[index].name, "Buzzer OFF - Taken");
-    sendRecordToLocalServer(doses[index].name, "TAKEN");
-
-    buzzerOn(); delay(90); buzzerOff(); delay(70);
-    buzzerOn(); delay(90); buzzerOff();
-    delay(1500);
-  } else {
-    Serial.printf("MISSED: %s\n", doses[index].name);
-    showOledMessage("DOSE MISSED!", doses[index].name, "Logged as Missed");
-    sendRecordToLocalServer(doses[index].name, "MISSED");
-    delay(1500);
-  }
-
-  lockServo.write(SERVO_LOCK_ANGLE);
-  digitalWrite(doses[index].ledPin, LOW);
-}
-
-void setup() {
-  Serial.begin(115200);
-
-  pinMode(PIN_IR, INPUT);
-  pinMode(PIN_LED_M, OUTPUT);
-  pinMode(PIN_LED_A, OUTPUT);
-  pinMode(PIN_LED_N, OUTPUT);
-
-  pinMode(PIN_BTN_M, INPUT_PULLUP);
-  pinMode(PIN_BTN_A, INPUT_PULLUP);
-  pinMode(PIN_BTN_N, INPUT_PULLUP);
-
-  setAllLedsOff();
-
-  ledcAttach(PIN_BUZZER, 2000, 8);
-  buzzerOff();
-
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  lockServo.setPeriodHertz(50);
-  lockServo.attach(PIN_SERVO, 500, 2400);
-  lockServo.write(SERVO_LOCK_ANGLE);
-
-  if (display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
-    oledReady = true;
-    showOledMessage("MediCare System", "Booting...", "Connecting Wi-Fi");
-  }
-
-  digitalWrite(PIN_LED_M, HIGH);
-  digitalWrite(PIN_LED_A, HIGH);
-  digitalWrite(PIN_LED_N, HIGH);
-  buzzerOn();
-  delay(180);
-  buzzerOff();
-  setAllLedsOff();
-
-  WiFi.begin(ssid, password);
-  Serial.print("Connecting to Wi-Fi");
-  int retries = 0;
-  while (WiFi.status() != WL_CONNECTED && retries < 30) {
-    delay(500);
-    Serial.print(".");
-    retries++;
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Connected! ESP32 IP: ");
-    Serial.println(WiFi.localIP());
-    configTime(gmtOffset_sec, daylightOffset, ntpServer);
-    showOledMessage("MediCare Ready", "Wi-Fi ON", "Syncing IST Time...");
-  } else {
-    Serial.println("Wi-Fi connection failed.");
-    showOledMessage("MediCare Ready", "No Wi-Fi", "Check Hotspot");
-  }
-}
-
-void loop() {
-  if (WiFi.status() != WL_CONNECTED) {
-    static unsigned long lastReconnect = 0;
-    if (millis() - lastReconnect > 10000) {
-      lastReconnect = millis();
-      WiFi.begin(ssid, password);
+    async function selectPatient(index) {
+      const res = await fetch('/api/patient/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ index })
+      });
+      if (res.ok) {
+        const out = await res.json();
+        const p = out.patient;
+        document.getElementById('dispName').innerText = p.name;
+        document.getElementById('dispAge').innerText = p.age;
+        document.getElementById('dispCond').innerText = p.condition;
+        document.getElementById('dispTimes').innerText = `${p.morning_time} | ${p.afternoon_time} | ${p.night_time}`;
+      }
     }
-  }
 
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) {
-    showOledMessage("MediCare", "Syncing Time...", "IST (UTC+5:30)");
-    delay(1500);
-    return;
-  }
-
-  if (timeinfo.tm_hour == 0 && timeinfo.tm_min == 0 && timeinfo.tm_sec < 10) {
-    for (int i = 0; i < 3; i++) {
-      doses[i].triggeredToday = false;
-      doses[i].takenToday = false;
+    async function clearPatients() {
+      await fetch('/api/patient/clear', { method: 'POST' });
+      renderPatientList([]);
     }
-  }
 
-  for (int i = 0; i < 3; i++) {
-    if (!doses[i].triggeredToday &&
-        timeinfo.tm_hour == doses[i].hour &&
-        timeinfo.tm_min == doses[i].minute) {
-      doses[i].triggeredToday = true;
-      triggerDoseReminder(i);
+    async function fetchLogs() {
+      const res = await fetch('/api/logs');
+      const data = await res.json();
+
+      document.getElementById('liveStatus').innerText = data.status;
+      document.getElementById('statTotal').innerText = data.stats.total;
+      document.getElementById('statTaken').innerText = data.stats.taken;
+      document.getElementById('statMissed').innerText = data.stats.missed;
+
+      const tbody = document.getElementById('historyBody');
+      if (data.records.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:#777;">Waiting for ESP32 dose events...</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = data.records.map(r => {
+        const badgeClass = r.status === 'TAKEN' ? 'badge-taken' : 'badge-missed';
+        return `<tr>
+          <td>${r.timestamp}</td>
+          <td>${r.patient_name || 'Patient'}</td>
+          <td><strong>${r.slot}</strong></td>
+          <td><span class="${badgeClass}">${r.status}</span></td>
+          <td>${r.method}</td>
+        </tr>`;
+      }).join('');
     }
-  }
 
-  char timeBuf[16];
-  strftime(timeBuf, sizeof(timeBuf), "%I:%M:%S %p", &timeinfo);
-  showOledMessage("MediCare IST", timeBuf, "8AM | 1PM | 8PM");
-  delay(500);
-}
+    async function simulateDose(status) {
+      await fetch('/api/dose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          patient_slot: 'Morning',
+          status: status,
+          method: 'Dashboard Demo Test'
+        })
+      });
+      fetchLogs();
+    }
+
+    async function clearLogs() {
+      await fetch('/api/clear', { method: 'POST' });
+      fetchLogs();
+    }
+
+    fetchLogs();
+    setInterval(fetchLogs, 2000);
+  </script>
+</body>
+</html>
