@@ -1,0 +1,295 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP32Servo.h>
+#include "time.h"
+
+// ================= 1. WI-FI / HOTSPOT CREDENTIALS =================
+const char* ssid     = "YOUR_WIFI_NAME";
+const char* password = "YOUR_WIFI_PASSWORD";
+
+// ================= 2. LOCAL FLASK SERVER ENDPOINT =================
+// Replace <LAPTOP_IP> with your laptop's IPv4 address (e.g., http://10.146.179.99:5000/api/dose)
+const char* serverUrl = "http://<LAPTOP_IP>:5000/api/dose";
+
+// ================= 3. NTP TIME SETTINGS (IST = UTC + 5:30) =================
+const char* ntpServer      = "pool.ntp.org";
+const long  gmtOffset_sec  = 5 * 3600 + 30 * 60;
+const int   daylightOffset = 0;
+
+// ================= 4. OLED SETTINGS =================
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1
+#define SCREEN_ADDRESS 0x3C
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+bool oledReady = false;
+
+// ================= 5. PIN DEFINITIONS =================
+const int PIN_SERVO   = 13;
+const int PIN_IR      = 32;
+const int PIN_LED_M   = 25; // Morning LED
+const int PIN_LED_A   = 26; // Afternoon LED
+const int PIN_LED_N   = 27; // Night LED
+const int PIN_BUZZER  = 4;  // Passive Buzzer (PWM Tone)
+
+const int PIN_BTN_M   = 18; // Morning Button (Active LOW)
+const int PIN_BTN_A   = 19; // Afternoon Button (Active LOW)
+const int PIN_BTN_N   = 23; // Night Button (Active LOW)
+
+// ================= 6. DOSE SCHEDULE (24-Hour Format) =================
+struct DoseSchedule {
+  const char* name;
+  int hour;
+  int minute;
+  int ledPin;
+  int btnPin;
+  bool triggeredToday;
+  bool takenToday;
+};
+
+DoseSchedule doses[3] = {
+  {"Morning",   8,  0, PIN_LED_M, PIN_BTN_M, false, false},
+  {"Afternoon", 13, 0, PIN_LED_A, PIN_BTN_A, false, false},
+  {"Night",     20, 0, PIN_LED_N, PIN_BTN_N, false, false}
+};
+
+const int SERVO_LOCK_ANGLE            = 0;
+const int SERVO_UNLOCK_ANGLE          = 90;
+const unsigned long CONFIRM_WINDOW_MS = 30000;
+
+Servo lockServo;
+
+void showOledMessage(const char* line1, const char* line2 = "", const char* line3 = "") {
+  if (!oledReady) return;
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 2);
+  display.println(line1);
+
+  if (strlen(line2) > 0) {
+    display.setTextSize(2);
+    display.setCursor(0, 18);
+    display.println(line2);
+  }
+
+  if (strlen(line3) > 0) {
+    display.setTextSize(1);
+    display.setCursor(0, 48);
+    display.println(line3);
+  }
+  display.display();
+}
+
+void setAllLedsOff() {
+  digitalWrite(PIN_LED_M, LOW);
+  digitalWrite(PIN_LED_A, LOW);
+  digitalWrite(PIN_LED_N, LOW);
+}
+
+void buzzerOn() {
+  ledcWrite(PIN_BUZZER, 128);
+}
+
+void buzzerOff() {
+  ledcWrite(PIN_BUZZER, 0);
+}
+
+bool isMedicineDetectedByIR() {
+  return (digitalRead(PIN_IR) == LOW);
+}
+
+bool isConfirmButtonPressed(int slotIndex) {
+  if (digitalRead(doses[slotIndex].btnPin) == LOW) return true;
+  if (digitalRead(PIN_BTN_M) == LOW || digitalRead(PIN_BTN_A) == LOW || digitalRead(PIN_BTN_N) == LOW) {
+    return true;
+  }
+  return false;
+}
+
+String getCurrentTimeString() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) return "Time Unavailable";
+  char buf[32];
+  strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+  return String(buf);
+}
+
+void sendRecordToLocalServer(const char* slotName, const char* status) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Wi-Fi disconnected; record not sent.");
+    return;
+  }
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(5000);
+
+  String timestamp = getCurrentTimeString();
+  String payload = String("{\"patient_slot\":\"") + slotName +
+                   "\",\"status\":\"" + status +
+                   "\",\"timestamp\":\"" + timestamp + "\"}";
+
+  if (http.begin(client, serverUrl)) {
+    http.addHeader("Content-Type", "application/json");
+    int httpCode = http.POST(payload);
+    Serial.printf("Local server POST (%s - %s) -> HTTP %d\n", slotName, status, httpCode);
+    http.end();
+  } else {
+    Serial.println("Failed to connect to local server URL.");
+  }
+}
+
+void triggerDoseReminder(int index) {
+  Serial.printf("\n=== %s Reminder Started ===\n", doses[index].name);
+
+  setAllLedsOff();
+  digitalWrite(doses[index].ledPin, HIGH);
+  lockServo.write(SERVO_UNLOCK_ANGLE);
+  showOledMessage("MEDICINE TIME", doses[index].name, "Press Btn / Take Pill");
+
+  unsigned long startTime = millis();
+  bool confirmed = false;
+
+  while (millis() - startTime < CONFIRM_WINDOW_MS) {
+    buzzerOn();
+    for (int i = 0; i < 4; i++) {
+      if (isConfirmButtonPressed(index) || isMedicineDetectedByIR()) {
+        confirmed = true;
+        break;
+      }
+      delay(50);
+    }
+    buzzerOff();
+    if (confirmed) break;
+
+    for (int i = 0; i < 6; i++) {
+      if (isConfirmButtonPressed(index) || isMedicineDetectedByIR()) {
+        confirmed = true;
+        break;
+      }
+      delay(50);
+    }
+    if (confirmed) break;
+  }
+
+  buzzerOff();
+  delay(200);
+
+  if (confirmed) {
+    doses[index].takenToday = true;
+    Serial.printf("TAKEN: %s\n", doses[index].name);
+    showOledMessage("CONFIRMED", doses[index].name, "Buzzer OFF - Taken");
+    sendRecordToLocalServer(doses[index].name, "TAKEN");
+
+    buzzerOn(); delay(90); buzzerOff(); delay(70);
+    buzzerOn(); delay(90); buzzerOff();
+    delay(1500);
+  } else {
+    Serial.printf("MISSED: %s\n", doses[index].name);
+    showOledMessage("DOSE MISSED!", doses[index].name, "Logged as Missed");
+    sendRecordToLocalServer(doses[index].name, "MISSED");
+    delay(1500);
+  }
+
+  lockServo.write(SERVO_LOCK_ANGLE);
+  digitalWrite(doses[index].ledPin, LOW);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PIN_IR, INPUT);
+  pinMode(PIN_LED_M, OUTPUT);
+  pinMode(PIN_LED_A, OUTPUT);
+  pinMode(PIN_LED_N, OUTPUT);
+
+  pinMode(PIN_BTN_M, INPUT_PULLUP);
+  pinMode(PIN_BTN_A, INPUT_PULLUP);
+  pinMode(PIN_BTN_N, INPUT_PULLUP);
+
+  setAllLedsOff();
+
+  ledcAttach(PIN_BUZZER, 2000, 8);
+  buzzerOff();
+
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  lockServo.setPeriodHertz(50);
+  lockServo.attach(PIN_SERVO, 500, 2400);
+  lockServo.write(SERVO_LOCK_ANGLE);
+
+  if (display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+    oledReady = true;
+    showOledMessage("MediCare System", "Booting...", "Connecting Wi-Fi");
+  }
+
+  digitalWrite(PIN_LED_M, HIGH);
+  digitalWrite(PIN_LED_A, HIGH);
+  digitalWrite(PIN_LED_N, HIGH);
+  buzzerOn();
+  delay(180);
+  buzzerOff();
+  setAllLedsOff();
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to Wi-Fi");
+  int retries = 0;
+  while (WiFi.status() != WL_CONNECTED && retries < 30) {
+    delay(500);
+    Serial.print(".");
+    retries++;
+  }
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("Connected! ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+    configTime(gmtOffset_sec, daylightOffset, ntpServer);
+    showOledMessage("MediCare Ready", "Wi-Fi ON", "Syncing IST Time...");
+  } else {
+    Serial.println("Wi-Fi connection failed.");
+    showOledMessage("MediCare Ready", "No Wi-Fi", "Check Hotspot");
+  }
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    static unsigned long lastReconnect = 0;
+    if (millis() - lastReconnect > 10000) {
+      lastReconnect = millis();
+      WiFi.begin(ssid, password);
+    }
+  }
+
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) {
+    showOledMessage("MediCare", "Syncing Time...", "IST (UTC+5:30)");
+    delay(1500);
+    return;
+  }
+
+  if (timeinfo.tm_hour == 0 && timeinfo.tm_min == 0 && timeinfo.tm_sec < 10) {
+    for (int i = 0; i < 3; i++) {
+      doses[i].triggeredToday = false;
+      doses[i].takenToday = false;
+    }
+  }
+
+  for (int i = 0; i < 3; i++) {
+    if (!doses[i].triggeredToday &&
+        timeinfo.tm_hour == doses[i].hour &&
+        timeinfo.tm_min == doses[i].minute) {
+      doses[i].triggeredToday = true;
+      triggerDoseReminder(i);
+    }
+  }
+
+  char timeBuf[16];
+  strftime(timeBuf, sizeof(timeBuf), "%I:%M:%S %p", &timeinfo);
+  showOledMessage("MediCare IST", timeBuf, "8AM | 1PM | 8PM");
+  delay(500);
+}
